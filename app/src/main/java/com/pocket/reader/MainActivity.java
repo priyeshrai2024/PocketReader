@@ -20,6 +20,7 @@ import android.os.ParcelFileDescriptor;
 import android.text.InputType;
 import android.util.LruCache;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AbsListView;
@@ -34,6 +35,10 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader;
+
+import java.io.InputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -51,8 +56,21 @@ public class MainActivity extends Activity {
     // PdfRenderer is not thread safe: it is only touched on this one thread
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private PdfRenderer renderer;
+    private final ExecutorService reader = Executors.newSingleThreadExecutor();
+    private volatile BookInfo info;
+    private volatile String opening;
+    private final ArrayDeque<Integer> history = new ArrayDeque<>();
+    private PageSlider slider;
 
-    private LruCache<String, Bitmap[]> cache;
+    private static final class Rendered {
+        final Bitmap[] slices;
+        final List<RectF> areas = new ArrayList<>();
+        final List<Integer> targets = new ArrayList<>();
+
+        Rendered(Bitmap[] slices) { this.slices = slices; }
+    }
+
+    private LruCache<String, Rendered> cache;
     private SharedPreferences prefs;
     private ListView list;
     private View bar;
@@ -96,7 +114,7 @@ public class MainActivity extends Activity {
             h.title.setTextColor(theme == 2 ? Color.LTGRAY : Color.GRAY);
             String key = key(page);
             h.want = key;
-            Bitmap[] ready = cache.get(key);
+            Rendered ready = cache.get(key);
             if (ready != null) {
                 show(h, ready);
             } else {
@@ -114,14 +132,15 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        PDFBoxResourceLoader.init(getApplicationContext());
         prefs = getSharedPreferences("reader", MODE_PRIVATE);
         zoom = prefs.getFloat("zoom", 1.5f);
         flow = prefs.getBoolean("flow", true);
         theme = prefs.getInt("theme", 0);
-        cache = new LruCache<String, Bitmap[]>((int) (Runtime.getRuntime().maxMemory() / 1024 / 3)) {
-            @Override protected int sizeOf(String k, Bitmap[] v) {
+        cache = new LruCache<String, Rendered>((int) (Runtime.getRuntime().maxMemory() / 1024 / 3)) {
+            @Override protected int sizeOf(String k, Rendered v) {
                 int total = 0;
-                for (Bitmap b : v) total += b.getByteCount() / 1024;
+                for (Bitmap b : v.slices) total += b.getByteCount() / 1024;
                 return total;
             }
         };
@@ -131,6 +150,7 @@ public class MainActivity extends Activity {
 
         LinearLayout buttons = new LinearLayout(this);
         button(buttons, "Open", v -> pick());
+        button(buttons, "Chapters", v -> showChapters());
         pageButton = button(buttons, "Page", v -> askPage());
         markButton = button(buttons, "☆", v -> toggleMark());
         button(buttons, "Saved", v -> showMarks());
@@ -151,7 +171,7 @@ public class MainActivity extends Activity {
 
         list = new ListView(this);
         list.setDivider(null);
-        list.setFastScrollEnabled(true);
+        list.setVerticalScrollBarEnabled(false);
         list.setAdapter(adapter);
         list.setOnScrollListener(new AbsListView.OnScrollListener() {
             @Override public void onScrollStateChanged(AbsListView v, int s) { }
@@ -184,6 +204,22 @@ public class MainActivity extends Activity {
         menu.setOnClickListener(v -> bar.setVisibility(
                 bar.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
         frame.addView(menu, new FrameLayout.LayoutParams(140, 140, Gravity.BOTTOM | Gravity.END));
+        slider = new PageSlider(this, p -> {
+            slider.setVisibility(View.GONE);
+            jump(p);
+        });
+        slider.setVisibility(View.GONE);
+        frame.addView(slider, new FrameLayout.LayoutParams(
+                (int) (120 * getResources().getDisplayMetrics().density), -1, Gravity.END));
+        Button jumper = new Button(this);
+        jumper.setText("⇕");
+        jumper.setAlpha(0.7f);
+        jumper.setOnClickListener(v -> {
+            slider.set(current, pages);
+            slider.setVisibility(slider.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+        });
+        FrameLayout.LayoutParams above = new FrameLayout.LayoutParams(140, 140, Gravity.BOTTOM | Gravity.START);
+        frame.addView(jumper, above);
         root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
         refresh();
@@ -240,6 +276,8 @@ public class MainActivity extends Activity {
                     adapter.notifyDataSetChanged();
                     list.setSelection(page);
                     updateLabels();
+                    history.clear();
+                    readInfo(uri);
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> Toast.makeText(this,
@@ -261,11 +299,11 @@ public class MainActivity extends Activity {
         worker.execute(() -> {
             // skip pages that were scrolled past before their turn came
             if (!key.equals(h.want)) return;
-            Bitmap[] slices = cache.get(key);
-            if (slices == null) slices = build(page, w, z, f);
-            if (slices == null) return;
-            cache.put(key, slices);
-            Bitmap[] done = slices;
+            Rendered made = cache.get(key);
+            if (made == null) made = build(page, w, z, f);
+            if (made == null) return;
+            cache.put(key, made);
+            Rendered done = made;
             runOnUiThread(() -> {
                 if (key.equals(h.want)) show(h, done);
             });
@@ -283,14 +321,14 @@ public class MainActivity extends Activity {
             int g = generation;
             worker.execute(() -> {
                 if (g != generation || Math.abs(p - current) > 2 || cache.get(key) != null) return;
-                Bitmap[] slices = build(p, w, z, f);
-                if (slices != null) cache.put(key, slices);
+                Rendered made = build(p, w, z, f);
+                if (made != null) cache.put(key, made);
             });
         }
     }
 
     /** Runs on the worker thread. */
-    private Bitmap[] build(int index, int w, float z, boolean reflow) {
+    private Rendered build(int index, int w, float z, boolean reflow) {
         if (renderer == null || w <= 0 || index >= renderer.getPageCount()) return null;
         try {
             Bitmap src;
@@ -324,8 +362,31 @@ public class MainActivity extends Activity {
                     canvas.drawBitmap(src, from, to, paint);
                 }
             }
+            Rendered made = new Rendered(out);
+            BookInfo book = info;
+            if (book != null) {
+                Paint mark = new Paint();
+                mark.setColor(0xFF3366CC);
+                for (BookInfo.Link link : book.links(index)) {
+                    float l = link.left * sw, t = link.top * sh, right = link.right * sw, b = link.bottom * sh;
+                    for (Reflow.Op op : r.ops) {
+                        float x0 = Math.max(l, op.sx), x1 = Math.min(right, op.sx + op.sw);
+                        float y0 = Math.max(t, op.sy), y1 = Math.min(b, op.sy + op.sh);
+                        if (x1 - x0 < 3 || y1 - y0 < (b - t) / 2) continue;
+                        float kx = op.dw / op.sw, ky = op.dh / op.sh;
+                        RectF area = new RectF(op.dx + (x0 - op.sx) * kx, op.dy + (y0 - op.sy) * ky,
+                                op.dx + (x1 - op.sx) * kx, op.dy + (y1 - op.sy) * ky);
+                        made.areas.add(area);
+                        made.targets.add(link.page);
+                        for (int i = 0; i < out.length; i++) {
+                            new Canvas(out[i]).drawRect(area.left, area.bottom - i * SLICE,
+                                    area.right, area.bottom - i * SLICE + 2, mark);
+                        }
+                    }
+                }
+            }
             src.recycle();
-            return out;
+            return made;
         } catch (Exception | OutOfMemoryError e) {
             cache.evictAll();
             return null;
@@ -341,9 +402,39 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void show(Holder h, Bitmap[] slices) {
+    /** Returns the page linked at this point, or -1. The nearest link within a fingertip wins. */
+    private int linkAt(Rendered r, float x, float y) {
+        float best = 14 * getResources().getDisplayMetrics().density;
+        int target = -1;
+        for (int i = 0; i < r.areas.size(); i++) {
+            RectF a = r.areas.get(i);
+            float dx = Math.max(0, Math.max(a.left - x, x - a.right));
+            float dy = Math.max(0, Math.max(a.top - y, y - a.bottom));
+            float d = (float) Math.hypot(dx, dy);
+            if (d < best) {
+                best = d;
+                target = r.targets.get(i);
+            }
+        }
+        return target;
+    }
+
+    private void jump(int page) {
+        if (page < 0 || page >= pages) return;
+        history.push(current);
+        list.setSelection(page);
+    }
+
+    @Override public void onBackPressed() {
+        if (history.isEmpty()) super.onBackPressed();
+        else list.setSelection(history.pop());
+    }
+
+    private void show(Holder h, Rendered made) {
         h.body.removeAllViews();
-        for (Bitmap b : slices) {
+        for (int n = 0; n < made.slices.length; n++) {
+            Bitmap b = made.slices[n];
+            int top = n * SLICE;
             ImageView image = new ImageView(this);
             image.setImageBitmap(b);
             image.setAdjustViewBounds(true);
@@ -356,6 +447,16 @@ public class MainActivity extends Activity {
                         0, 0, -0.9f, 0, 255,
                         0, 0, 0, 1, 0}));
             }
+            float[] at = new float[2];
+            image.setOnTouchListener((v, e) -> {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    float k = b.getWidth() / (float) v.getWidth();
+                    at[0] = e.getX() * k;
+                    at[1] = e.getY() * k + top;
+                }
+                return false;
+            });
+            image.setOnClickListener(v -> jump(linkAt(made, at[0], at[1])));
             h.body.addView(image, new LinearLayout.LayoutParams(-1, -2));
         }
     }
@@ -409,8 +510,47 @@ public class MainActivity extends Activity {
         for (int i = 0; i < names.length; i++) names[i] = "Page " + (saved.get(i) + 1);
         new AlertDialog.Builder(this)
                 .setTitle("Bookmarks")
-                .setItems(names, (d, i) -> list.setSelection(saved.get(i)))
+                .setItems(names, (d, i) -> jump(saved.get(i)))
                 .show();
+    }
+
+    private void showChapters() {
+        if (pages == 0) return;
+        BookInfo book = info;
+        if (book == null || book.chapters.isEmpty()) {
+            Toast.makeText(this, book == null ? "Still reading the chapter list, try again shortly"
+                    : "This PDF has no chapter list", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] names = new String[book.chapters.size()];
+        for (int i = 0; i < names.length; i++) {
+            BookInfo.Chapter c = book.chapters.get(i);
+            names[i] = (c.depth == 0 ? "" : c.depth == 1 ? "    " : "        ") + c.title + "  ·  " + (c.page + 1);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Chapters")
+                .setItems(names, (d, i) -> jump(book.chapters.get(i).page))
+                .show();
+    }
+
+    private void readInfo(Uri uri) {
+        opening = uri.toString();
+        BookInfo old = info;
+        info = null;
+        reader.execute(() -> {
+            if (old != null) old.close();
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                BookInfo next = new BookInfo(in);
+                runOnUiThread(() -> {
+                    if (!uri.toString().equals(opening)) return;
+                    info = next;
+                    refresh();
+                });
+            } catch (Exception | OutOfMemoryError e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        "Chapters and links could not be read from this PDF", Toast.LENGTH_LONG).show());
+            }
+        });
     }
 
     private void askPage() {
@@ -423,7 +563,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton("Go", (d, w) -> {
                     try {
                         int p = Integer.parseInt(input.getText().toString());
-                        list.setSelection(Math.max(1, Math.min(pages, p)) - 1);
+                        jump(Math.max(1, Math.min(pages, p)) - 1);
                     } catch (NumberFormatException ignored) {
                     }
                 })
@@ -435,6 +575,11 @@ public class MainActivity extends Activity {
             if (renderer != null) renderer.close();
         });
         worker.shutdown();
+        BookInfo old = info;
+        reader.execute(() -> {
+            if (old != null) old.close();
+        });
+        reader.shutdown();
         super.onDestroy();
     }
 }
