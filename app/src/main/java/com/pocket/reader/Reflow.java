@@ -8,7 +8,7 @@ import java.util.List;
 final class Reflow {
     /** Copy the source rectangle (sx, sy, sw, sh) to the destination (dx, dy, dw, dh). */
     static final class Op {
-        final int sx, sy, sw, sh;
+        int sx, sy, sw, sh;
         float dx, dy, dw, dh;
 
         Op(int sx, int sy, int sw, int sh, float k) {
@@ -18,6 +18,21 @@ final class Reflow {
             this.sh = sh;
             dw = sw * k;
             dh = sh * k;
+        }
+
+        /** Widens the source and destination together by up to 2 px sideways and 1 px up and down. */
+        void grow(int w, int h) {
+            float kx = dw / sw, ky = dh / sh;
+            int l = Math.min(2, sx), t = Math.min(1, sy);
+            int r = Math.min(2, w - sx - sw), b = Math.min(1, h - sy - sh);
+            sx -= l;
+            sy -= t;
+            sw += l + r;
+            sh += t + b;
+            dx -= l * kx;
+            dy -= t * ky;
+            dw += (l + r) * kx;
+            dh += (t + b) * ky;
         }
     }
 
@@ -115,13 +130,11 @@ final class Reflow {
         Arrays.sort(heights);
         int med = heights[heights.length / 2];
 
-        // drop the running header: title and page number far apart on the top line
+        // the running header is kept, but on its own line so it doesn't join a paragraph
         Line first = lines.get(0);
-        if (lines.size() > 1 && first.h < med * 1.4f
+        boolean header = lines.size() > 1 && first.h < med * 1.4f
                 && lines.get(1).y - first.y - first.h > med * 0.6f
-                && words(first, w * 0.1f).size() > 1) {
-            lines.remove(0);
-        }
+                && words(first, w * 0.1f).size() > 1;
 
         int left = w, right = 0;
         for (Line l : lines) {
@@ -140,12 +153,12 @@ final class Reflow {
             int gapBefore = prevEnd < 0 ? med * 2 : l.y - prevEnd;
             prevEnd = l.y + l.h;
             boolean isShort = l.x1 - left < textW * 0.8f;
-            boolean heading = isShort && (l.h > med * 1.2f
+            boolean heading = isShort && !(header && l == first) && (l.h > med * 1.2f
                     || (gapBefore > med * 0.9f && l.x0 - left < textW * 0.02f));
             boolean indented = l.x0 - left > textW * 0.09f;
             boolean isLong = l.x1 - l.x0 > textW * 0.85f;
 
-            if (heading || l.h > med * 2.2f || (indented && !isLong)) {
+            if ((header && l == first) || heading || l.h > med * 2.2f || (indented && !isLong)) {
                 // headings, equations and figures stay in one piece
                 flow.endLine();
                 inParagraph = false;
@@ -164,6 +177,7 @@ final class Reflow {
         }
         flow.endLine();
         r.height = (int) Math.ceil(flow.y) + pad;
+        for (Op op : r.ops) op.grow(w, h);
         return r;
     }
 

@@ -303,6 +303,8 @@ public class MainActivity extends Activity {
             int sw = src.getWidth(), sh = src.getHeight();
             int[] px = new int[sw * sh];
             src.getPixels(px, 0, sw, 0, 0, sw, sh);
+            darken(px);
+            src.setPixels(px, 0, sw, 0, 0, sw, sh);
             Reflow.Result r = reflow ? Reflow.reflow(px, sw, sh, w, z) : Reflow.crop(px, sw, sh, w);
 
             int height = Math.max(1, r.height);
@@ -327,6 +329,15 @@ public class MainActivity extends Activity {
         } catch (Exception | OutOfMemoryError e) {
             cache.evictAll();
             return null;
+        }
+    }
+
+    private static void darken(int[] px) {
+        int[] curve = new int[256];
+        for (int v = 0; v < 256; v++) curve[v] = v < 200 ? v * v / 200 : v;
+        for (int i = 0; i < px.length; i++) {
+            int c = px[i];
+            px[i] = 0xFF000000 | curve[(c >> 16) & 255] << 16 | curve[(c >> 8) & 255] << 8 | curve[c & 255];
         }
     }
 
