@@ -1,0 +1,429 @@
+package com.pocket.reader;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffColorFilter;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.pdf.PdfRenderer;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.text.InputType;
+import android.util.LruCache;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.AbsListView;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+    private static final int PICK = 1;
+    private static final int RENDER_WIDTH = 1400;
+    private static final int SLICE = 2048;
+    private static final String[] THEMES = {"Light", "Sepia", "Dark"};
+
+    // PdfRenderer is not thread safe: it is only touched on this one thread
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private PdfRenderer renderer;
+
+    private LruCache<String, Bitmap[]> cache;
+    private SharedPreferences prefs;
+    private ListView list;
+    private View bar;
+    private Button flowButton, themeButton, markButton, pageButton;
+
+    private String book;
+    private int pages = 0;
+    private volatile int generation = 0;
+    private volatile int current = 0;
+    private int width = 0;
+    private float zoom;
+    private boolean flow;
+    private int theme;
+
+    private static final class Holder extends LinearLayout {
+        TextView title;
+        LinearLayout body;
+        volatile String want;
+
+        Holder(Activity a) {
+            super(a);
+            setOrientation(VERTICAL);
+            title = new TextView(a);
+            title.setGravity(Gravity.CENTER);
+            title.setPadding(0, 16, 0, 8);
+            body = new LinearLayout(a);
+            body.setOrientation(VERTICAL);
+            addView(title);
+            addView(body);
+        }
+    }
+
+    private final BaseAdapter adapter = new BaseAdapter() {
+        @Override public int getCount() { return pages; }
+        @Override public Object getItem(int i) { return i; }
+        @Override public long getItemId(int i) { return i; }
+
+        @Override public View getView(int page, View recycled, ViewGroup parent) {
+            Holder h = recycled == null ? new Holder(MainActivity.this) : (Holder) recycled;
+            h.title.setText("Page " + (page + 1));
+            h.title.setTextColor(theme == 2 ? Color.LTGRAY : Color.GRAY);
+            String key = key(page);
+            h.want = key;
+            Bitmap[] ready = cache.get(key);
+            if (ready != null) {
+                show(h, ready);
+            } else {
+                h.body.removeAllViews();
+                TextView wait = new TextView(MainActivity.this);
+                wait.setText("Loading…");
+                wait.setGravity(Gravity.CENTER);
+                wait.setMinHeight(Math.max(600, list.getHeight()));
+                h.body.addView(wait);
+                load(page, h);
+            }
+            return h;
+        }
+    };
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        prefs = getSharedPreferences("reader", MODE_PRIVATE);
+        zoom = prefs.getFloat("zoom", 1.5f);
+        flow = prefs.getBoolean("flow", true);
+        theme = prefs.getInt("theme", 0);
+        cache = new LruCache<String, Bitmap[]>((int) (Runtime.getRuntime().maxMemory() / 1024 / 3)) {
+            @Override protected int sizeOf(String k, Bitmap[] v) {
+                int total = 0;
+                for (Bitmap b : v) total += b.getByteCount() / 1024;
+                return total;
+            }
+        };
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout buttons = new LinearLayout(this);
+        button(buttons, "Open", v -> pick());
+        pageButton = button(buttons, "Page", v -> askPage());
+        markButton = button(buttons, "☆", v -> toggleMark());
+        button(buttons, "Saved", v -> showMarks());
+        button(buttons, "A−", v -> setZoom(zoom - 0.25f));
+        button(buttons, "A+", v -> setZoom(zoom + 0.25f));
+        flowButton = button(buttons, "", v -> {
+            flow = !flow;
+            refresh();
+        });
+        themeButton = button(buttons, "", v -> {
+            theme = (theme + 1) % THEMES.length;
+            refresh();
+        });
+        HorizontalScrollView scroller = new HorizontalScrollView(this);
+        scroller.addView(buttons);
+        bar = scroller;
+        root.addView(bar);
+
+        list = new ListView(this);
+        list.setDivider(null);
+        list.setFastScrollEnabled(true);
+        list.setAdapter(adapter);
+        list.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override public void onScrollStateChanged(AbsListView v, int s) { }
+
+            @Override public void onScroll(AbsListView v, int first, int visible, int total) {
+                if (total == 0 || visible == 0) return;
+                View top = v.getChildAt(0);
+                int page = first;
+                if (visible > 1 && top != null && top.getBottom() < v.getHeight() / 3) page++;
+                if (page != current) {
+                    current = page;
+                    updateLabels();
+                    prefs.edit().putInt("page:" + book, page).apply();
+                    prefetch(page);
+                }
+            }
+        });
+        list.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != width) {
+                width = r - l;
+                v.post(this::refresh);
+            }
+        });
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(list);
+        Button menu = new Button(this);
+        menu.setText("☰");
+        menu.setAlpha(0.7f);
+        menu.setOnClickListener(v -> bar.setVisibility(
+                bar.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+        frame.addView(menu, new FrameLayout.LayoutParams(140, 140, Gravity.BOTTOM | Gravity.END));
+        root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(root);
+        refresh();
+
+        String last = prefs.getString("uri", null);
+        if (last != null) open(Uri.parse(last));
+    }
+
+    private Button button(LinearLayout parent, String text, View.OnClickListener action) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setOnClickListener(action);
+        parent.addView(b);
+        return b;
+    }
+
+    private void pick() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/pdf");
+        startActivityForResult(i, PICK);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (request != PICK || result != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException ignored) {
+            // the file still opens now, it just won't reopen by itself
+        }
+        open(uri);
+    }
+
+    private void open(Uri uri) {
+        worker.execute(() -> {
+            try {
+                ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(uri, "r");
+                PdfRenderer next = new PdfRenderer(fd);
+                if (renderer != null) renderer.close();
+                renderer = next;
+                int count = next.getPageCount();
+                runOnUiThread(() -> {
+                    book = uri.toString();
+                    pages = count;
+                    prefs.edit().putString("uri", book).apply();
+                    int page = Math.min(prefs.getInt("page:" + book, 0), count - 1);
+                    current = page;
+                    cache.evictAll();
+                    generation++;
+                    adapter.notifyDataSetChanged();
+                    list.setSelection(page);
+                    updateLabels();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        "Could not open the PDF. Download it to your phone and try again.",
+                        Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    private String key(int page) {
+        return generation + ":" + page;
+    }
+
+    private void load(int page, Holder h) {
+        String key = key(page);
+        int w = width;
+        float z = zoom;
+        boolean f = flow;
+        worker.execute(() -> {
+            // skip pages that were scrolled past before their turn came
+            if (!key.equals(h.want)) return;
+            Bitmap[] slices = cache.get(key);
+            if (slices == null) slices = build(page, w, z, f);
+            if (slices == null) return;
+            cache.put(key, slices);
+            Bitmap[] done = slices;
+            runOnUiThread(() -> {
+                if (key.equals(h.want)) show(h, done);
+            });
+        });
+    }
+
+    private void prefetch(int page) {
+        for (int step : new int[] {1, -1, 2}) {
+            int p = page + step;
+            if (p < 0 || p >= pages) continue;
+            String key = key(p);
+            int w = width;
+            float z = zoom;
+            boolean f = flow;
+            int g = generation;
+            worker.execute(() -> {
+                if (g != generation || Math.abs(p - current) > 2 || cache.get(key) != null) return;
+                Bitmap[] slices = build(p, w, z, f);
+                if (slices != null) cache.put(key, slices);
+            });
+        }
+    }
+
+    /** Runs on the worker thread. */
+    private Bitmap[] build(int index, int w, float z, boolean reflow) {
+        if (renderer == null || w <= 0 || index >= renderer.getPageCount()) return null;
+        try {
+            Bitmap src;
+            try (PdfRenderer.Page page = renderer.openPage(index)) {
+                int h = RENDER_WIDTH * page.getHeight() / page.getWidth();
+                src = Bitmap.createBitmap(RENDER_WIDTH, h, Bitmap.Config.ARGB_8888);
+                src.eraseColor(Color.WHITE);
+                page.render(src, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+            }
+            int sw = src.getWidth(), sh = src.getHeight();
+            int[] px = new int[sw * sh];
+            src.getPixels(px, 0, sw, 0, 0, sw, sh);
+            Reflow.Result r = reflow ? Reflow.reflow(px, sw, sh, w, z) : Reflow.crop(px, sw, sh, w);
+
+            int height = Math.max(1, r.height);
+            Bitmap[] out = new Bitmap[(height + SLICE - 1) / SLICE];
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            Rect from = new Rect();
+            RectF to = new RectF();
+            for (int i = 0; i < out.length; i++) {
+                int top = i * SLICE;
+                out[i] = Bitmap.createBitmap(w, Math.min(SLICE, height - top), Bitmap.Config.RGB_565);
+                Canvas canvas = new Canvas(out[i]);
+                canvas.drawColor(Color.WHITE);
+                for (Reflow.Op op : r.ops) {
+                    if (op.dy + op.dh < top || op.dy > top + SLICE) continue;
+                    from.set(op.sx, op.sy, op.sx + op.sw, op.sy + op.sh);
+                    to.set(op.dx, op.dy - top, op.dx + op.dw, op.dy - top + op.dh);
+                    canvas.drawBitmap(src, from, to, paint);
+                }
+            }
+            src.recycle();
+            return out;
+        } catch (Exception | OutOfMemoryError e) {
+            cache.evictAll();
+            return null;
+        }
+    }
+
+    private void show(Holder h, Bitmap[] slices) {
+        h.body.removeAllViews();
+        for (Bitmap b : slices) {
+            ImageView image = new ImageView(this);
+            image.setImageBitmap(b);
+            image.setAdjustViewBounds(true);
+            if (theme == 1) {
+                image.setColorFilter(new PorterDuffColorFilter(0xFFEFE3C8, PorterDuff.Mode.MULTIPLY));
+            } else if (theme == 2) {
+                image.setColorFilter(new ColorMatrixColorFilter(new float[] {
+                        -0.9f, 0, 0, 0, 255,
+                        0, -0.9f, 0, 0, 255,
+                        0, 0, -0.9f, 0, 255,
+                        0, 0, 0, 1, 0}));
+            }
+            h.body.addView(image, new LinearLayout.LayoutParams(-1, -2));
+        }
+    }
+
+    private void setZoom(float z) {
+        zoom = Math.max(1f, Math.min(3.5f, z));
+        refresh();
+    }
+
+    /** Saves the settings and redraws from the current page. */
+    private void refresh() {
+        prefs.edit().putFloat("zoom", zoom).putBoolean("flow", flow).putInt("theme", theme).apply();
+        flowButton.setText(flow ? "Reflow: on" : "Reflow: off");
+        themeButton.setText(THEMES[theme]);
+        list.setBackgroundColor(theme == 0 ? Color.WHITE : theme == 1 ? 0xFFEFE3C8 : 0xFF1A1A1A);
+        int page = current;
+        generation++;
+        cache.evictAll();
+        adapter.notifyDataSetChanged();
+        list.setSelection(page);
+        updateLabels();
+    }
+
+    private Set<String> marks() {
+        return new HashSet<>(prefs.getStringSet("marks:" + book, Collections.emptySet()));
+    }
+
+    private void updateLabels() {
+        pageButton.setText(pages == 0 ? "Page" : (current + 1) + " / " + pages);
+        markButton.setText(marks().contains(String.valueOf(current)) ? "★" : "☆");
+    }
+
+    private void toggleMark() {
+        if (pages == 0) return;
+        Set<String> m = marks();
+        String p = String.valueOf(current);
+        if (!m.remove(p)) m.add(p);
+        prefs.edit().putStringSet("marks:" + book, m).apply();
+        updateLabels();
+    }
+
+    private void showMarks() {
+        List<Integer> saved = new ArrayList<>();
+        for (String s : marks()) saved.add(Integer.parseInt(s));
+        Collections.sort(saved);
+        if (saved.isEmpty()) {
+            Toast.makeText(this, "Tap ☆ to bookmark a page", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] names = new String[saved.size()];
+        for (int i = 0; i < names.length; i++) names[i] = "Page " + (saved.get(i) + 1);
+        new AlertDialog.Builder(this)
+                .setTitle("Bookmarks")
+                .setItems(names, (d, i) -> list.setSelection(saved.get(i)))
+                .show();
+    }
+
+    private void askPage() {
+        if (pages == 0) return;
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        new AlertDialog.Builder(this)
+                .setTitle("Go to page")
+                .setView(input)
+                .setPositiveButton("Go", (d, w) -> {
+                    try {
+                        int p = Integer.parseInt(input.getText().toString());
+                        list.setSelection(Math.max(1, Math.min(pages, p)) - 1);
+                    } catch (NumberFormatException ignored) {
+                    }
+                })
+                .show();
+    }
+
+    @Override protected void onDestroy() {
+        worker.execute(() -> {
+            if (renderer != null) renderer.close();
+        });
+        worker.shutdown();
+        super.onDestroy();
+    }
+}
